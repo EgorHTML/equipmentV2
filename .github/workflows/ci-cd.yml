@@ -1,0 +1,133 @@
+name: equipment-module-ci-cd
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            apps/gateway/package-lock.json
+            apps/equipment/package-lock.json
+            apps/reporting/package-lock.json
+
+      - name: Install gateway dependencies
+        working-directory: apps/gateway
+        run: npm ci
+
+      - name: Build gateway
+        working-directory: apps/gateway
+        run: npm run build
+
+      - name: Test gateway
+        working-directory: apps/gateway
+        run: npm run test:e2e
+
+      - name: Install equipment dependencies
+        working-directory: apps/equipment
+        run: npm ci
+
+      - name: Build equipment
+        working-directory: apps/equipment
+        run: npm run build
+
+      - name: Test equipment
+        working-directory: apps/equipment
+        run: npm run test:e2e
+
+      - name: Install reporting dependencies
+        working-directory: apps/reporting
+        run: npm ci
+
+      - name: Build reporting
+        working-directory: apps/reporting
+        run: npm run build
+
+      - name: Test reporting
+        working-directory: apps/reporting
+        run: npm run test:e2e
+
+      - name: Validate Docker Compose files
+        env:
+          PG_HOST: postgres
+          PG_PORT: 5432
+          PG_USER: ci_user
+          PG_PASSWORD: ci_password
+          PG_DB: ci_db
+          REGISTRY_NAMESPACE: dummy-owner
+          IMAGE_TAG: latest
+        run: |
+          docker compose -f docker-compose.dev.yml config >/dev/null
+          docker compose -f docker-compose.prod.yml config >/dev/null
+          docker compose -f docker-compose.registry.yml config >/dev/null
+
+  publish-images:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    needs: validate
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        app: [gateway, equipment, reporting]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image coordinates
+        id: vars
+        env:
+          OWNER: ${{ github.repository_owner }}
+          APP: ${{ matrix.app }}
+          SHA: ${{ github.sha }}
+        run: |
+          echo "owner_lower=${OWNER,,}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${OWNER,,}/equipment-module-${APP}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate registry deployment compose with GitHub vars
+        env:
+          REGISTRY_NAMESPACE: ${{ steps.vars.outputs.owner_lower }}
+          IMAGE_TAG: latest
+          PG_HOST: ${{ vars.PG_HOST }}
+          PG_PORT: ${{ vars.PG_PORT }}
+          PG_USER: ${{ secrets.PG_USER }}
+          PG_PASSWORD: ${{ secrets.PG_PASSWORD }}
+          PG_DB: ${{ secrets.PG_DB }}
+        run: docker compose -f docker-compose.registry.yml config >/dev/null
+
+      - name: Build and push ${{ matrix.app }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./apps/${{ matrix.app }}
+          file: ./apps/${{ matrix.app }}/Dockerfile.prod
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.vars.outputs.image }}:latest
+            ${{ steps.vars.outputs.image }}:sha-${{ steps.vars.outputs.short_sha }}
